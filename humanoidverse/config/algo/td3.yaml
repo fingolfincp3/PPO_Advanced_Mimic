@@ -1,0 +1,40 @@
+# @package _global_
+
+algo:
+  _target_: humanoidverse.agents.td3.td3.TD3
+  _recursive_: False
+  config:
+    # TD3 specific parameters
+    buffer_size: 1000000
+    batch_size: 256
+    gamma: 0.99
+    tau: 0.005
+    policy_noise: 0.2
+    noise_clip: 0.5
+    policy_freq: 2 # Delayed policy update frequency
+    actor_learning_rate: 3.e-4
+    critic_learning_rate: 3.e-4
+    expl_noise: 0.1 # Std of Gaussian exploration noise
+    start_timesteps: 25000 # Timesteps for random actions at the beginning
+
+    # Common parameters
+    save_interval: 5000
+    load_optimizer: True
+    num_learning_iterations: 1000000 # Total training iterations
+
+    # Module configurations
+    module_dict:
+      actor: 
+        input_dim: [actor_obs]
+        output_dim: [robot_action_dim]
+        layer_config:
+          type: MLP
+          hidden_dims: [256, 256]
+          activation: ReLU
+      critic: 
+        input_dim: [critic_obs] # Note: action dim is added internally in TD3Critic
+        output_dim: ['1']
+        layer_config:
+          type: MLP
+          hidden_dims: [256, 256]
+          activation: ReLU

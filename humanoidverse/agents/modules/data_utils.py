@@ -1,5 +1,6 @@
 import torch
 from torch import nn, Tensor
+from typing import Dict, NamedTuple
 
 
 def compute_returns(self, rewards, values, dones, last_values, gamma, lam):
@@ -112,3 +113,78 @@ class RolloutStorage(nn.Module):
 
                 _batch_buffer_dict = {key: _buffer_dict[key][batch_idx] for key in self.stored_keys}
                 yield _batch_buffer_dict
+
+class ReplayBufferSamples(NamedTuple):
+    obs: Dict[str, torch.Tensor]
+    actions: torch.Tensor
+    next_obs: Dict[str, torch.Tensor]
+    dones: torch.Tensor
+    rewards: torch.Tensor
+
+class ReplayBuffer:
+    def __init__(
+        self,
+        num_envs: int,
+        buffer_size: int,
+        obs_dim_dict: Dict[str, int],
+        action_dim: int,
+        device: str = "cpu",
+    ):
+        self.num_envs = num_envs
+        self.buffer_size = buffer_size
+        self.obs_dim_dict = obs_dim_dict
+        self.action_dim = action_dim
+        self.device = device
+
+        self.obs = {}
+        self.next_obs = {}
+        for key, dim in self.obs_dim_dict.items():
+            self.obs[key] = torch.zeros((self.buffer_size, self.num_envs, dim), dtype=torch.float32, device=device)
+            self.next_obs[key] = torch.zeros((self.buffer_size, self.num_envs, dim), dtype=torch.float32, device=device)
+
+        self.actions = torch.zeros((self.buffer_size, self.num_envs, self.action_dim), dtype=torch.float32, device=device)
+        self.rewards = torch.zeros((self.buffer_size, self.num_envs), dtype=torch.float32, device=device)
+        self.dones = torch.zeros((self.buffer_size, self.num_envs), dtype=torch.float32, device=device)
+
+        self.pos = 0
+        self.full = False
+
+    def add(
+        self,
+        obs: Dict[str, torch.Tensor],
+        action: torch.Tensor,
+        next_obs: Dict[str, torch.Tensor],
+        reward: torch.Tensor,
+        done: torch.Tensor,
+    ) -> None:
+        for key in self.obs_dim_dict.keys():
+            self.obs[key][self.pos] = obs[key].clone().detach()
+            self.next_obs[key][self.pos] = next_obs[key].clone().detach()
+
+        self.actions[self.pos] = action.clone().detach()
+        self.rewards[self.pos] = reward.clone().detach()
+        self.dones[self.pos] = done.clone().detach()
+
+        self.pos += 1
+        if self.pos == self.buffer_size:
+            self.full = True
+            self.pos = 0
+
+    def sample(self, batch_size: int) -> ReplayBufferSamples:
+        upper_bound = self.buffer_size if self.full else self.pos
+        batch_inds = torch.randint(0, upper_bound, size=(batch_size,), device=self.device)
+        env_inds = torch.randint(0, self.num_envs, size=(batch_size,), device=self.device)
+
+        sampled_obs = {}
+        sampled_next_obs = {}
+        for key in self.obs_dim_dict.keys():
+            sampled_obs[key] = self.obs[key][batch_inds, env_inds]
+            sampled_next_obs[key] = self.next_obs[key][batch_inds, env_inds]
+
+        return ReplayBufferSamples(
+            obs=sampled_obs,
+            actions=self.actions[batch_inds, env_inds],
+            next_obs=sampled_next_obs,
+            dones=self.dones[batch_inds, env_inds],
+            rewards=self.rewards[batch_inds, env_inds],
+        )

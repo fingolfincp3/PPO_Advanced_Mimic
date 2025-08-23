@@ -168,10 +168,12 @@ def main(override_config: OmegaConf):
     # from checkpoint path
 
     ROBOVERSE_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    exported_policy_path = os.path.join(ROBOVERSE_ROOT_DIR, checkpoint_dir, 'exported')
+    #exported_policy_path = os.path.join(ROBOVERSE_ROOT_DIR, checkpoint_dir, 'exported')
+    exported_policy_path = os.path.join(checkpoint_dir, 'exported')
     os.makedirs(exported_policy_path, exist_ok=True)
     exported_policy_name = checkpoint_path.split('/')[-1]
-    exported_onnx_name = exported_policy_name.replace('.pt', '.onnx')
+    #exported_onnx_name = exported_policy_name.replace('.pt', '.onnx')
+    exported_onnx_name = os.path.basename(checkpoint_path).replace('.pt', '.onnx')
 
     if EXPORT_POLICY:
         export_policy_as_jit(algo.alg.actor_critic, exported_policy_path, exported_policy_name)
@@ -180,7 +182,7 @@ def main(override_config: OmegaConf):
         example_obs_dict = algo.get_example_obs()
         export_policy_as_onnx(algo.inference_model, exported_policy_path, exported_onnx_name, example_obs_dict)
         # Jiawei: don't have a better way for conflicts now; need to comment out the following line for force control
-        # export_policy_and_estimator_as_onnx(algo.inference_model, exported_policy_path, exported_onnx_name, example_obs_dict)
+        #export_policy_and_estimator_as_onnx(algo.inference_model, exported_policy_path, exported_onnx_name, example_obs_dict)
         logger.info(f'Exported policy as onnx to: {os.path.join(exported_policy_path, exported_onnx_name)}')
 
     algo.evaluate_policy()

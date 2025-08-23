@@ -46,7 +46,7 @@ def main(config: OmegaConf):
 
     # have to import torch after isaacgym
     import torch  # noqa: E402
-    from utils.common import seeding
+    from humanoidverse.utils.common import seeding # noqa: E402
     import wandb
     from humanoidverse.envs.base_task.base_task import BaseTask  # noqa: E402
     from humanoidverse.agents.base_algo.base_algo import BaseAlgo  # noqa: E402
