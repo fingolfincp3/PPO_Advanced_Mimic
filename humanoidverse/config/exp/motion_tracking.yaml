@@ -1,7 +1,8 @@
 # @package _global_
 
 defaults:
-  - /algo: ppo
+  - /algo: ${algo_type}
   - /env: motion_tracking
 
+algo_type: ppo # can be either 'ppo' or 'sac'
 experiment_name: TEST_Motion_Tracking

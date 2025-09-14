@@ -31,8 +31,8 @@ class BaseAlgo:
     def inference_model(self):
         return NotImplementedError
 
-    def env_step(self, actions, extra_info=None):
-        obs_dict, rewards, dones, extras = self.env.step(actions, extra_info)
+    def env_step(self, actions):
+        obs_dict, rewards, dones, extras = self.env.step(actions)
         return obs_dict, rewards, dones, extras
 
     @torch.no_grad()

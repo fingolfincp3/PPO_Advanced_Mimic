@@ -7,6 +7,47 @@ from torch.distributions import Normal
 
 from .modules import BaseModule
 
+class RunningMeanStd(nn.Module):
+    """在线计算状态的均值和标准差以进行归一化"""
+    def __init__(self, shape, epsilon=1e-4, device='cpu'):
+        super(RunningMeanStd, self).__init__()
+        self.epsilon = epsilon
+        
+        # 注册为缓冲区，这样在保存/加载模型时会被包含
+        self.register_buffer('mean', torch.zeros(shape, device=device))
+        self.register_buffer('var', torch.ones(shape, device=device))
+        self.register_buffer('count', torch.tensor(epsilon, device=device))
+        
+    def update(self, x):
+        """更新运行统计信息"""
+        batch_mean = torch.mean(x, dim=0)
+        batch_var = torch.var(x, dim=0, unbiased=False)
+        batch_count = x.shape[0]
+        self.update_from_moments(batch_mean, batch_var, batch_count)
+    
+    def update_from_moments(self, batch_mean, batch_var, batch_count):
+        """从批次统计信息更新运行统计信息"""
+        delta = batch_mean - self.mean
+        tot_count = self.count + batch_count
+        
+        new_mean = self.mean + delta * batch_count / tot_count
+        m_a = self.var * self.count
+        m_b = batch_var * batch_count
+        M2 = m_a + m_b + torch.square(delta) * self.count * batch_count / tot_count
+        new_var = M2 / tot_count
+        
+        self.mean.copy_(new_mean)
+        self.var.copy_(new_var)
+        self.count.copy_(tot_count)
+    
+    def normalize(self, x):
+        """归一化输入"""
+        return (x - self.mean) / torch.sqrt(self.var + self.epsilon)
+    
+    def denormalize(self, x):
+        """反归一化"""
+        return x * torch.sqrt(self.var + self.epsilon) + self.mean
+
 class PPOActor(nn.Module):
     def __init__(self,
                 obs_dim_dict,

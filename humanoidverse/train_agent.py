@@ -1,6 +1,7 @@
 import os
 import sys
 from pathlib import Path
+import argparse
 
 import hydra
 from hydra.core.hydra_config import HydraConfig
@@ -11,24 +12,65 @@ from omegaconf import OmegaConf
 import logging
 from loguru import logger
 
-
-
-
 from utils.config_utils import *  # noqa: E402, F403
 
 
+def create_parser():
+    parser = argparse.ArgumentParser(description="Train an RL agent.")
+    parser.add_argument('--algo', type=str, default='ppo', choices=['ppo', 'sac', 'td3'],
+                    help='The RL algorithm to use')
+    parser.add_argument('--enhanced-td3', action='store_true',
+                    help='Use enhanced TD3 configuration for better convergence')
+    return parser
+
 @hydra.main(config_path="config", config_name="base", version_base="1.1")
 def main(config: OmegaConf):
+    # Parse additional command line arguments
+    parser = create_parser()
+    args, remaining_args = parser.parse_known_args()
+
+    # Update config based on algorithm choice
+    if args.algo == 'sac':
+        # Check if this is a motion tracking task to use optimized config
+        is_motion_tracking = any('motion_tracking' in str(override) for override in config._overrides_list)
+        
+        if is_motion_tracking:
+            sac_config_path = os.path.join(os.path.dirname(__file__), 'config', 'algo', 'sac_motion_tracking.yaml')
+            logger.info("Using motion tracking optimized SAC configuration")
+        else:
+            sac_config_path = os.path.join(os.path.dirname(__file__), 'config', 'algo', 'sac.yaml')
+            logger.info("Using standard SAC configuration")
+            
+        sac_config = OmegaConf.load(sac_config_path)
+        config.algo = sac_config.algo
+    elif args.algo == 'td3':
+        # Check if this is a motion tracking task to use optimized config
+        is_motion_tracking = any('motion_tracking' in str(override) for override in config._overrides_list)
+        
+        # Check for enhanced TD3 configuration
+        if args.enhanced_td3:
+            td3_config_path = os.path.join(os.path.dirname(__file__), 'config', 'algo', 'td3_enhanced.yaml')
+            logger.info("Using enhanced TD3 configuration for better convergence")
+        elif is_motion_tracking:
+            td3_config_path = os.path.join(os.path.dirname(__file__), 'config', 'algo', 'td3_motion_tracking.yaml')
+            logger.info("Using motion tracking optimized TD3 configuration")
+        else:
+            td3_config_path = os.path.join(os.path.dirname(__file__), 'config', 'algo', 'td3.yaml')
+            logger.info("Using standard TD3 configuration")
+            
+        td3_config = OmegaConf.load(td3_config_path)
+        config.algo = td3_config.algo
+    # else default is ppo from base.yaml
+
     # import ipdb; ipdb.set_trace()
     simulator_type = config.simulator['_target_'].split('.')[-1]
     # import ipdb; ipdb.set_trace()
     if simulator_type == 'IsaacSim':
         from isaaclab.app import AppLauncher
-        import argparse
-        parser = argparse.ArgumentParser(description="Train an RL agent with RSL-RL.")
-        AppLauncher.add_app_launcher_args(parser)
+        isaac_parser = argparse.ArgumentParser(description="Train an RL agent with RSL-RL.")
+        AppLauncher.add_app_launcher_args(isaac_parser)
         
-        args_cli, hydra_args = parser.parse_known_args()
+        args_cli, hydra_args = isaac_parser.parse_known_args(remaining_args)
         sys.argv = [sys.argv[0]] + hydra_args
         args_cli.num_envs = config.num_envs
         args_cli.seed = config.seed
@@ -46,7 +88,7 @@ def main(config: OmegaConf):
 
     # have to import torch after isaacgym
     import torch  # noqa: E402
-    from humanoidverse.utils.common import seeding # noqa: E402
+    from utils.common import seeding
     import wandb
     from humanoidverse.envs.base_task.base_task import BaseTask  # noqa: E402
     from humanoidverse.agents.base_algo.base_algo import BaseAlgo  # noqa: E402
@@ -107,7 +149,8 @@ def main(config: OmegaConf):
     #     fabric.seed_everything(config.seed + rank)
     #     seeding(config.seed + rank, torch_deterministic=config.torch_deterministic)
     config.env.config.save_rendering_dir = str(Path(config.experiment_dir) / "renderings_training")
-    env: BaseEnv = instantiate(config=config.env, device=device)
+    from humanoidverse.envs.base_task.base_task import BaseTask  # Import moved here
+    env: BaseTask = instantiate(config=config.env, device=device)
 
 
     experiment_save_dir = Path(config.experiment_dir)

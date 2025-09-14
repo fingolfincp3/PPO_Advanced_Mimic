@@ -2,9 +2,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
-import numpy as np
+import gc
 
-from humanoidverse.agents.modules.td3_modules import TD3Actor, TD3Critic
+from humanoidverse.agents.modules.td3_modules import TD3Actor, TD3TwinQCritic
 from humanoidverse.agents.modules.data_utils import ReplayBuffer
 from humanoidverse.envs.base_task.base_task import BaseTask
 from humanoidverse.agents.base_algo.base_algo import BaseAlgo
@@ -24,13 +24,17 @@ from rich.panel import Panel
 from rich.live import Live
 console = Console()
 
-class TD3(BaseAlgo):
-    def __init__(self,
-                 env: BaseTask,
-                 config,
-                 log_dir=None,
-                 device='cpu'):
+def get_gpu_memory_info():
+    """Get current GPU memory usage information"""
+    if torch.cuda.is_available():
+        allocated = torch.cuda.memory_allocated() / 1024**3
+        reserved = torch.cuda.memory_reserved() / 1024**3
+        total = torch.cuda.get_device_properties(0).total_memory / 1024**3
+        return allocated, reserved, total
+    return 0, 0, 0
 
+class TD3(BaseAlgo):
+    def __init__(self, env: BaseTask, config, log_dir=None, device='cpu'):
         self.device = device
         self.env = env
         self.config = config
@@ -59,171 +63,190 @@ class TD3(BaseAlgo):
         self.episode_env_tensors = TensorAverageMeterDict()
         _ = self.env.reset_all()
 
+        # TD3 specific: policy update counter for delayed updates
+        self.total_iterations = 0
+
     def _init_config(self):
         # Env related Config
-        self.num_envs = self.env.config.num_envs
+        self.num_envs: int = self.env.config.num_envs
         self.algo_obs_dim_dict = self.env.config.robot.algo_obs_dim_dict
         self.num_act = self.env.config.robot.actions_dim
-        self.max_action = self.env.action_space.high[0]
 
         # Logging related Config
         self.save_interval = self.config.save_interval
-
+        
         # Training related Config
-        self.num_learning_iterations = self.config.num_learning_iterations
+        self.num_steps_per_env = self.config.num_steps_per_env
         self.load_optimizer = self.config.load_optimizer
+        self.num_learning_iterations = self.config.num_learning_iterations
+        self.init_at_random_ep_len = self.config.init_at_random_ep_len
 
-        # Algorithm related Config
-        self.buffer_size = self.config.buffer_size
-        self.batch_size = self.config.batch_size
-        self.gamma = self.config.gamma
-        self.tau = self.config.tau
-        self.policy_noise = self.config.policy_noise
-        self.noise_clip = self.config.noise_clip
-        self.policy_freq = self.config.policy_freq
+        # TD3 specific Config
         self.actor_learning_rate = self.config.actor_learning_rate
         self.critic_learning_rate = self.config.critic_learning_rate
-        self.expl_noise = self.config.expl_noise
-        self.start_timesteps = self.config.start_timesteps
+        self.gamma = self.config.gamma
+        self.tau = self.config.tau
+        self.num_learning_epochs = self.config.num_learning_epochs
+        self.num_mini_batches = self.config.num_mini_batches
+        self.max_grad_norm = self.config.max_grad_norm
+        
+        # TD3 specific parameters
+        self.policy_delay = self.config.policy_delay
+        self.target_noise = self.config.target_noise
+        self.noise_clip = self.config.noise_clip
+        self.exploration_noise = self.config.exploration_noise
+        self.replay_buffer_size = self.config.replay_buffer_size
 
     def setup(self):
+        allocated, reserved, total = get_gpu_memory_info()
+        logger.info(f"Initial GPU memory - Allocated: {allocated:.2f}GB, Reserved: {reserved:.2f}GB, Total: {total:.2f}GB")
+        
         logger.info("Setting up TD3")
         self._setup_models_and_optimizer()
-        logger.info("Setting up Replay Buffer")
+        
+        allocated, reserved, total = get_gpu_memory_info()
+        logger.info(f"After models GPU memory - Allocated: {allocated:.2f}GB, Reserved: {reserved:.2f}GB")
+        
+        logger.info(f"Setting up Storage")
         self._setup_storage()
+        
+        allocated, reserved, total = get_gpu_memory_info()
+        logger.info(f"Final GPU memory - Allocated: {allocated:.2f}GB, Reserved: {reserved:.2f}GB")
+        
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            gc.collect()
 
     def _setup_models_and_optimizer(self):
-        # Actor and Critics
         self.actor = TD3Actor(
             obs_dim_dict=self.algo_obs_dim_dict,
             module_config_dict=self.config.module_dict.actor,
-            num_actions=self.num_act,
-            max_action=self.max_action
+            num_actions=self.num_act
         ).to(self.device)
-        self.actor_target = TD3Actor(
+
+        self.critic = TD3TwinQCritic(
+            obs_dim_dict=self.algo_obs_dim_dict,
+            module_config_dict=self.config.module_dict.critic,
+            num_actions=self.num_act
+        ).to(self.device)
+
+        # Target networks for stable learning
+        self.target_actor = TD3Actor(
             obs_dim_dict=self.algo_obs_dim_dict,
             module_config_dict=self.config.module_dict.actor,
-            num_actions=self.num_act,
-            max_action=self.max_action
+            num_actions=self.num_act
         ).to(self.device)
-        self.actor_target.load_state_dict(self.actor.state_dict())
+        
+        self.target_critic = TD3TwinQCritic(
+            obs_dim_dict=self.algo_obs_dim_dict,
+            module_config_dict=self.config.module_dict.critic,
+            num_actions=self.num_act
+        ).to(self.device)
 
-        self.critic_1 = TD3Critic(
-            obs_dim_dict=self.algo_obs_dim_dict,
-            module_config_dict=self.config.module_dict.critic,
-            num_actions=self.num_act
-        ).to(self.device)
-        self.critic_2 = TD3Critic(
-            obs_dim_dict=self.algo_obs_dim_dict,
-            module_config_dict=self.config.module_dict.critic,
-            num_actions=self.num_act
-        ).to(self.device)
-        self.critic_1_target = TD3Critic(
-            obs_dim_dict=self.algo_obs_dim_dict,
-            module_config_dict=self.config.module_dict.critic,
-            num_actions=self.num_act
-        ).to(self.device)
-        self.critic_2_target = TD3Critic(
-            obs_dim_dict=self.algo_obs_dim_dict,
-            module_config_dict=self.config.module_dict.critic,
-            num_actions=self.num_act
-        ).to(self.device)
-        self.critic_1_target.load_state_dict(self.critic_1.state_dict())
-        self.critic_2_target.load_state_dict(self.critic_2.state_dict())
+        # Initialize target networks with same weights
+        self.target_actor.load_state_dict(self.actor.state_dict())
+        self.target_critic.load_state_dict(self.critic.state_dict())
 
-        # Optimizers
         self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=self.actor_learning_rate)
-        self.critic_optimizer = optim.Adam(list(self.critic_1.parameters()) + list(self.critic_2.parameters()), lr=self.critic_learning_rate)
+        self.critic_optimizer = optim.Adam(self.critic.parameters(), lr=self.critic_learning_rate)
 
     def _setup_storage(self):
-        self.storage = ReplayBuffer(self.num_envs, self.buffer_size, self.algo_obs_dim_dict, self.num_act, self.device)
-
-    def _train_mode(self):
-        self.actor.train()
-        self.critic_1.train()
-        self.critic_2.train()
+        # TD3 uses experience replay buffer with dynamic size adjustment
+        total_obs_dim = sum(self.algo_obs_dim_dict.values())
+        estimated_memory_per_step = (
+            total_obs_dim * 2 + self.num_act + 2
+        ) * self.num_envs * 4 / (1024**3)
+        
+        max_memory_gb = 2.0
+        max_buffer_size = int(max_memory_gb / estimated_memory_per_step)
+        actual_buffer_size = min(self.replay_buffer_size, max_buffer_size)
+        
+        if actual_buffer_size < self.replay_buffer_size:
+            logger.warning(f"Reducing replay buffer size from {self.replay_buffer_size} to {actual_buffer_size} due to memory constraints")
+        
+        self.replay_buffer = ReplayBuffer(
+            num_envs=self.num_envs,
+            buffer_size=actual_buffer_size,
+            obs_dim_dict=self.algo_obs_dim_dict,
+            action_dim=self.num_act,
+            device=self.device
+        )
+        
+        self.actual_replay_buffer_size = actual_buffer_size
 
     def _eval_mode(self):
         self.actor.eval()
-        self.critic_1.eval()
-        self.critic_2.eval()
+        self.critic.eval()
+
+    def _train_mode(self):
+        self.actor.train()
+        self.critic.train()
 
     def load(self, ckpt_path):
         if ckpt_path is not None:
             logger.info(f"Loading checkpoint from {ckpt_path}")
             loaded_dict = torch.load(ckpt_path, map_location=self.device)
             self.actor.load_state_dict(loaded_dict["actor_model_state_dict"])
-            self.actor_target.load_state_dict(loaded_dict["actor_model_state_dict"])
-            self.critic_1.load_state_dict(loaded_dict["critic_1_model_state_dict"])
-            self.critic_2.load_state_dict(loaded_dict["critic_2_model_state_dict"])
-            self.critic_1_target.load_state_dict(loaded_dict["critic_1_model_state_dict"])
-            self.critic_2_target.load_state_dict(loaded_dict["critic_2_model_state_dict"])
-
+            self.critic.load_state_dict(loaded_dict["critic_model_state_dict"])
+            self.target_actor.load_state_dict(loaded_dict["target_actor_model_state_dict"])
+            self.target_critic.load_state_dict(loaded_dict["target_critic_model_state_dict"])
+            
             if self.load_optimizer:
                 self.actor_optimizer.load_state_dict(loaded_dict["actor_optimizer_state_dict"])
                 self.critic_optimizer.load_state_dict(loaded_dict["critic_optimizer_state_dict"])
-            
+                    
             self.current_learning_iteration = loaded_dict["iter"]
-            self.tot_timesteps = self.current_learning_iteration * self.num_envs
-            logger.info(f"Successfully loaded checkpoint. Resuming from iteration {self.current_learning_iteration}")
-            return loaded_dict.get("infos")
+            self.total_iterations = loaded_dict.get("total_iterations", 0)
+            return loaded_dict["infos"]
 
     def save(self, path, infos=None):
         logger.info(f"Saving checkpoint to {path}")
-        torch.save({
+        save_dict = {
             'actor_model_state_dict': self.actor.state_dict(),
-            'critic_1_model_state_dict': self.critic_1.state_dict(),
-            'critic_2_model_state_dict': self.critic_2.state_dict(),
+            'critic_model_state_dict': self.critic.state_dict(),
+            'target_actor_model_state_dict': self.target_actor.state_dict(),
+            'target_critic_model_state_dict': self.target_critic.state_dict(),
             'actor_optimizer_state_dict': self.actor_optimizer.state_dict(),
             'critic_optimizer_state_dict': self.critic_optimizer.state_dict(),
             'iter': self.current_learning_iteration,
+            'total_iterations': self.total_iterations,
             'infos': infos,
-        }, path)
+        }
+            
+        torch.save(save_dict, path)
 
     def learn(self):
+        if self.init_at_random_ep_len:
+            self.env.episode_length_buf = torch.randint_like(self.env.episode_length_buf, high=int(self.env.max_episode_length))
+        
         obs_dict = self.env.reset_all()
         for obs_key in obs_dict.keys():
             obs_dict[obs_key] = obs_dict[obs_key].to(self.device)
             
         self._train_mode()
 
-        tot_iter = self.num_learning_iterations
+        num_learning_iterations = self.num_learning_iterations
+        tot_iter = self.current_learning_iteration + num_learning_iterations
         
-        for it in track(range(self.current_learning_iteration, tot_iter), description="Learning Iterations"):
+        for it in range(self.current_learning_iteration, tot_iter):
             self.start_time = time.time()
 
-            # Select action randomly or from policy
-            if self.tot_timesteps < self.start_timesteps:
-                actions = torch.rand((self.num_envs, self.num_act), device=self.device) * 2 - 1
-            else:
-                actions = self.actor.act(obs_dict["actor_obs"])
-                noise = torch.randn_like(actions) * self.expl_noise
-                actions = (actions + noise).clamp(-self.max_action, self.max_action)
-
-            # Perform action
-            actor_state = {"actions": actions}
-            next_obs_dict, rewards, dones, infos = self.env.step(actor_state)
-            for obs_key in next_obs_dict.keys():
-                next_obs_dict[obs_key] = next_obs_dict[obs_key].to(self.device)
-            rewards, dones = rewards.to(self.device), dones.to(self.device)
-
-            # Store data in replay buffer
-            self.storage.add(obs_dict, actions, next_obs_dict, rewards, dones)
-
-            # Update current obs
-            obs_dict = next_obs_dict
-
-            self.collection_time = time.time() - self.start_time
-
-            # Train agent after collecting sufficient data
-            loss_dict = {}
-            if self.tot_timesteps >= self.start_timesteps:
-                loss_dict = self._training_step(it)
+            obs_dict = self._rollout_step(obs_dict)
             
-            self.learn_time = time.time() - self.start_time - self.collection_time
+            # TD3 updates after collecting enough data - 降低训练启动门槛
+            min_buffer_threshold = min(self.num_steps_per_env * 5, self.actual_replay_buffer_size // 20)
+            if self.replay_buffer.pos > min_buffer_threshold or self.replay_buffer.full:
+                loss_dict = self._training_step()
+            else:
+                loss_dict = {'Actor': 0.0, 'Critic': 0.0}
+                # 添加调试信息
+                if it % 10 == 0:
+                    logger.info(f"TD3 waiting for more data: {self.replay_buffer.pos}/{min_buffer_threshold}, full: {self.replay_buffer.full}")
+
+            self.stop_time = time.time()
+            self.learn_time = self.stop_time - self.start_time
 
             # Logging
-            self._process_env_step_logging(rewards, dones, infos)
             log_dict = {
                 'it': it,
                 'loss_dict': loss_dict,
@@ -232,85 +255,183 @@ class TD3(BaseAlgo):
                 'ep_infos': self.ep_infos,
                 'rewbuffer': self.rewbuffer,
                 'lenbuffer': self.lenbuffer,
-                'num_learning_iterations': tot_iter
+                'num_learning_iterations': num_learning_iterations
             }
             self._post_epoch_logging(log_dict)
-            
-            if (it + 1) % self.save_interval == 0:
-                self.save(os.path.join(self.log_dir, f'model_{it+1}.pt'))
-            
+            if it % self.save_interval == 0:
+                self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(it)))
             self.ep_infos.clear()
-            self.current_learning_iteration = it
-            self.tot_timesteps += self.num_envs
-
-        self.save(os.path.join(self.log_dir, f'model_{self.current_learning_iteration}.pt'))
-
-    def _training_step(self, total_it):
-        loss_dict = {'Critic': 0, 'Actor': 0}
         
-        # Sample replay buffer 
-        data = self.storage.sample(self.batch_size)
+        self.current_learning_iteration += num_learning_iterations
+        self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(self.current_learning_iteration)))
 
-        with torch.no_grad():
-            # Select action according to policy and add clipped noise
-            noise = (torch.randn_like(data.actions) * self.policy_noise).clamp(-self.noise_clip, self.noise_clip)
-            next_action = (self.actor_target(data.next_obs["actor_obs"]) + noise).clamp(-self.max_action, self.max_action)
+    def _rollout_step(self, obs_dict):
+        with torch.inference_mode():
+            for i in range(self.num_steps_per_env):
+                current_obs = obs_dict.copy()
+                actions = self.actor.act(obs_dict["actor_obs"], noise_scale=self.exploration_noise)
 
-            # Compute the target Q value
-            target_Q1 = self.critic_1_target(data.next_obs["critic_obs"], next_action)
-            target_Q2 = self.critic_2_target(data.next_obs["critic_obs"], next_action)
-            target_Q = torch.min(target_Q1, target_Q2)
-            target_Q = data.rewards.unsqueeze(1) + (~data.dones.unsqueeze(1)) * self.gamma * target_Q
+                actor_state = {"actions": actions}
+                next_obs_dict, rewards, dones, infos = self.env.step(actor_state)
+                
+                for obs_key in next_obs_dict.keys():
+                    next_obs_dict[obs_key] = next_obs_dict[obs_key].to(self.device)
+                rewards, dones = rewards.to(self.device), dones.to(self.device)
 
-        # Get current Q estimates
-        current_Q1 = self.critic_1(data.obs["critic_obs"], data.actions)
-        current_Q2 = self.critic_2(data.obs["critic_obs"], data.actions)
+                self.replay_buffer.add(
+                    obs=current_obs,
+                    action=actions,
+                    next_obs=next_obs_dict,
+                    reward=rewards,
+                    done=dones.float()
+                )
 
-        # Compute critic loss
-        critic_loss = F.mse_loss(current_Q1, target_Q) + F.mse_loss(current_Q2, target_Q)
-        loss_dict['Critic'] = critic_loss.item()
+                obs_dict = next_obs_dict
+                self.episode_env_tensors.add(infos["to_log"])
+                self._process_env_step(rewards, dones, infos)
 
-        # Optimize the critic
-        self.critic_optimizer.zero_grad()
-        critic_loss.backward()
-        self.critic_optimizer.step()
+                if self.log_dir is not None:
+                    if 'episode' in infos:
+                        self.ep_infos.append(infos['episode'])
+                    self.cur_reward_sum += rewards
+                    self.cur_episode_length += 1
+                    new_ids = (dones > 0).nonzero(as_tuple=False)
+                    self.rewbuffer.extend(self.cur_reward_sum[new_ids][:, 0].cpu().numpy().tolist())
+                    self.lenbuffer.extend(self.cur_episode_length[new_ids][:, 0].cpu().numpy().tolist())
+                    self.cur_reward_sum[new_ids] = 0
+                    self.cur_episode_length[new_ids] = 0
 
-        # Delayed policy updates
-        if total_it % self.policy_freq == 0:
-            # Compute actor loss
-            actor_loss = -self.critic_1(data.obs["critic_obs"], self.actor(data.obs["actor_obs"])).mean()
-            loss_dict['Actor'] = actor_loss.item()
+            self.stop_time = time.time()
+            self.collection_time = self.stop_time - self.start_time
+            self.start_time = self.stop_time
+
+        return obs_dict
+
+    def _process_env_step(self, rewards, dones, infos):
+        self.actor.reset(dones)
+        self.critic.reset(dones)
+
+    def _training_step(self):
+        loss_dict = {'Actor': 0, 'Critic': 0}
+
+        for epoch in range(self.num_learning_epochs):
+            for _ in range(self.num_mini_batches):
+                available_samples = self.replay_buffer.pos if not self.replay_buffer.full else self.actual_replay_buffer_size
+                # 调整批处理大小策略以确保足够大的批处理量
+                batch_size = min(512, available_samples // 2, self.num_envs * 2)
+                batch_size = max(batch_size, 64)
+                
+                batch_data = self.replay_buffer.sample(batch_size)
+                loss_dict = self._update_td3_step(batch_data, loss_dict)
+
+        num_updates = self.num_learning_epochs * self.num_mini_batches
+        for key in loss_dict.keys():
+            loss_dict[key] /= num_updates
             
-            # Optimize the actor 
-            self.actor_optimizer.zero_grad()
-            actor_loss.backward()
-            self.actor_optimizer.step()
-
-            # Update the frozen target models
-            for param, target_param in zip(self.critic_1.parameters(), self.critic_1_target.parameters()):
-                target_param.data.copy_(self.tau * param.data + (1 - self.tau) * target_param.data)
-
-            for param, target_param in zip(self.critic_2.parameters(), self.critic_2_target.parameters()):
-                target_param.data.copy_(self.tau * param.data + (1 - self.tau) * target_param.data)
-
-            for param, target_param in zip(self.actor.parameters(), self.actor_target.parameters()):
-                target_param.data.copy_(self.tau * param.data + (1 - self.tau) * target_param.data)
-        
         return loss_dict
 
-    def _process_env_step_logging(self, rewards, dones, infos):
-        if self.log_dir is not None:
-            if 'episode' in infos:
-                self.ep_infos.append(infos['episode'])
-            self.cur_reward_sum += rewards
-            self.cur_episode_length += 1
-            new_ids = (dones > 0).nonzero(as_tuple=False)
-            self.rewbuffer.extend(self.cur_reward_sum[new_ids][:, 0].cpu().numpy().tolist())
-            self.lenbuffer.extend(self.cur_episode_length[new_ids][:, 0].cpu().numpy().tolist())
-            self.cur_reward_sum[new_ids] = 0
-            self.cur_episode_length[new_ids] = 0
+    def _update_td3_step(self, batch_data, loss_dict):
+        obs_dict = batch_data.obs
+        actions = batch_data.actions
+        rewards = batch_data.rewards.unsqueeze(1)
+        next_obs_dict = batch_data.next_obs
+        dones = batch_data.dones.unsqueeze(1)
+        
+        obs = obs_dict['actor_obs']
+        next_obs = next_obs_dict['actor_obs']
+
+        # Update critic
+        critic_loss = self._update_critic(obs_dict, actions, rewards, next_obs_dict, dones)
+        loss_dict['Critic'] += critic_loss.item()
+
+        # TD3: Delayed policy update
+        if self.total_iterations % self.policy_delay == 0:
+            # Pass the complete obs_dict instead of just actor_obs
+            actor_loss = self._update_actor(obs_dict)
+            loss_dict['Actor'] += actor_loss.item()
+            self._soft_update_target_networks()
+            
+            # 添加调试信息
+            if self.total_iterations % (self.policy_delay * 10) == 0:
+                logger.info(f"TD3 Training - Actor Loss: {actor_loss.item():.4f}, Critic Loss: {critic_loss.item():.4f}")
+                logger.info(f"Reward stats - Mean: {rewards.mean().item():.4f}, Min: {rewards.min().item():.4f}, Max: {rewards.max().item():.4f}")
+
+        self.total_iterations += 1
+        return loss_dict
+
+    def _update_critic(self, obs_dict, actions, rewards, next_obs_dict, dones):
+        with torch.no_grad():
+            next_actions = self.target_actor(next_obs_dict['actor_obs'])
+            noise = (torch.randn_like(next_actions) * self.target_noise).clamp(-self.noise_clip, self.noise_clip)
+            next_actions = (next_actions + noise).clamp(-1, 1)
+            
+            next_q1, next_q2 = self.target_critic(next_obs_dict, next_actions)
+            next_q = torch.min(next_q1, next_q2)
+            target_q = rewards + (1 - dones) * self.gamma * next_q
+
+        current_q1, current_q2 = self.critic(obs_dict, actions)
+        critic_loss = F.mse_loss(current_q1, target_q) + F.mse_loss(current_q2, target_q)
+
+        self.critic_optimizer.zero_grad()
+        critic_loss.backward()
+        nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
+        self.critic_optimizer.step()
+
+        return critic_loss
+
+    def _update_actor(self, obs_dict):
+        # Extract actor observation from obs_dict
+        if isinstance(obs_dict, dict):
+            actor_obs = obs_dict['actor_obs']
+        else:
+            actor_obs = obs_dict
+            obs_dict = self._create_obs_dict_for_critic(obs_dict)
+        
+        actions = self.actor(actor_obs)
+        q1_value = self.critic.q1(obs_dict, actions)
+        actor_loss = -q1_value.mean()
+        
+        # 诊断信息
+        if self.total_iterations % (self.policy_delay * 20) == 0:
+            with torch.no_grad():
+                action_std = actions.std().item()
+                action_mean = actions.mean().item()
+                q_mean = q1_value.mean().item()
+                logger.info(f"Actor Update - Q mean: {q_mean:.4f}, Action std: {action_std:.4f}, Action mean: {action_mean:.4f}")
+
+        self.actor_optimizer.zero_grad()
+        actor_loss.backward()
+        nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
+        self.actor_optimizer.step()
+
+        return actor_loss
+
+    def _soft_update_target_networks(self):
+        for target_param, param in zip(self.target_critic.parameters(), self.critic.parameters()):
+            target_param.data.copy_(self.tau * param.data + (1 - self.tau) * target_param.data)
+            
+        for target_param, param in zip(self.target_actor.parameters(), self.actor.parameters()):
+            target_param.data.copy_(self.tau * param.data + (1 - self.tau) * target_param.data)
+
+    def _create_obs_dict_for_critic(self, obs_tensor):
+        obs_dict = {}
+        if isinstance(obs_tensor, dict):
+            return obs_tensor
+            
+        start_idx = 0
+        for obs_key in sorted(self.algo_obs_dim_dict.keys()):
+            obs_dim = self.algo_obs_dim_dict[obs_key]
+            obs_dict[obs_key] = obs_tensor[:, start_idx:start_idx + obs_dim]
+            start_idx += obs_dim
+            
+        return obs_dict
+
+    @property
+    def inference_model(self):
+        return {"actor": self.actor, "critic": self.critic}
 
     def _post_epoch_logging(self, log_dict, width=80, pad=35):
+        self.tot_timesteps += self.num_steps_per_env * self.env.num_envs
         self.tot_time += log_dict['collection_time'] + log_dict['learn_time']
         iteration_time = log_dict['collection_time'] + log_dict['learn_time']
 
@@ -328,58 +449,70 @@ class TD3(BaseAlgo):
                 self.writer.add_scalar('Episode/' + key, value, log_dict['it'])
                 ep_string += f"""{f'Mean episode {key}:':>{pad}} {value:.4f}\n"""
 
-        fps = int(self.num_envs / (iteration_time + 1e-8))
-        
-        # Log losses
-        for loss_key, loss_value in log_dict['loss_dict'].items():
-            self.writer.add_scalar(f'Loss/{loss_key}', loss_value, log_dict['it'])
+        train_log_dict = {}
+        fps = int(self.num_steps_per_env * self.env.num_envs / (log_dict['collection_time'] + log_dict['learn_time']))
+        train_log_dict['fps'] = fps
+        train_log_dict['exploration_noise'] = self.exploration_noise
 
-        self.writer.add_scalar('Perf/total_fps', fps, log_dict['it'])
+        env_log_dict = self.episode_env_tensors.mean_and_clear()
+        env_log_dict = {f"Env/{k}": v for k, v in env_log_dict.items()}
+
+        self._logging_to_writer(log_dict, train_log_dict, env_log_dict)
+
+        str = f" \033[1m Learning iteration {log_dict['it']}/{self.current_learning_iteration + log_dict['num_learning_iterations']} \033[0m "
+
         if len(log_dict['rewbuffer']) > 0:
-            self.writer.add_scalar('Train/mean_reward', statistics.mean(log_dict['rewbuffer']), log_dict['it'])
-            self.writer.add_scalar('Train/mean_episode_length', statistics.mean(log_dict['lenbuffer']), log_dict['it'])
-
-        str_ = f" \033[1m Learning iteration {log_dict['it']}/{log_dict['num_learning_iterations']} \033[0m "
-
-        if len(log_dict['rewbuffer']) > 0:
-            log_string = (f"""{str_.center(width, ' ')}\n\n"""
-                          f"""{'Computation:':>{pad}} {fps:.0f} steps/s (Collection: {log_dict['collection_time']:.3f}s, Learning {log_dict['learn_time']:.3f}s)\n"""
+            log_string = (f"""{str.center(width, ' ')}\n\n"""
+                          f"""{'Computation:':>{pad}} {train_log_dict['fps']:.0f} steps/s (Collection: {log_dict[
+                            'collection_time']:.3f}s, Learning {log_dict['learn_time']:.3f}s)\n"""
+                          f"""{'Exploration noise:':>{pad}} {train_log_dict['exploration_noise']:.3f}\n"""
                           f"""{'Mean reward:':>{pad}} {statistics.mean(log_dict['rewbuffer']):.2f}\n"""
                           f"""{'Mean episode length:':>{pad}} {statistics.mean(log_dict['lenbuffer']):.2f}\n""")
         else:
-            log_string = (f"""{str_.center(width, ' ')}\n\n"""
-                          f"""{'Computation:':>{pad}} {fps:.0f} steps/s (collection: {log_dict['collection_time']:.3f}s, learning {log_dict['learn_time']:.3f}s)\n""")
+            log_string = (f"""{str.center(width, ' ')}\n\n"""
+                          f"""{'Computation:':>{pad}} {train_log_dict['fps']:.0f} steps/s (collection: {log_dict[
+                            'collection_time']:.3f}s, learning {log_dict['learn_time']:.3f}s)\n"""
+                          f"""{'Exploration noise:':>{pad}} {train_log_dict['exploration_noise']:.3f}\n""")
 
-        for k, v in log_dict['loss_dict'].items():
-            log_string += f"""{f'{k} Loss:':>{pad}} {v:.4f}\n"""
-
+        env_log_string = ""
+        for k, v in env_log_dict.items():
+            entry = f"{f'{k}:':>{pad}} {v:.4f}"
+            env_log_string += f"{entry}\n"
+        log_string += env_log_string
         log_string += ep_string
         log_string += (f"""{'-' * width}\n"""
                        f"""{'Total timesteps:':>{pad}} {self.tot_timesteps}\n"""
                        f"""{'Iteration time:':>{pad}} {iteration_time:.2f}s\n"""
                        f"""{'Total time:':>{pad}} {self.tot_time:.2f}s\n"""
-                       f"""{'ETA:':>{pad}} {self.tot_time / (log_dict['it'] + 1) * (log_dict['num_learning_iterations'] - log_dict['it']):.1f}s\n""")
+                       f"""{'ETA:':>{pad}} {self.tot_time / (log_dict['it'] + 1) * (
+                               log_dict['num_learning_iterations'] - log_dict['it']):.1f}s\n""")
         log_string += f"Logging Directory: {self.log_dir}"
 
-        with Live(Panel(log_string, title="Training Log"), refresh_per_second=1, console=console):
+        with Live(Panel(log_string, title="Training Log"), refresh_per_second=4, console=console):
             pass
 
-    ##########################################################################################
-    # Code for Evaluation
-    ##########################################################################################
+    def _logging_to_writer(self, log_dict, train_log_dict, env_log_dict):
+        for loss_key, loss_value in log_dict['loss_dict'].items():
+            self.writer.add_scalar(f'Loss/{loss_key}', loss_value, log_dict['it'])
+        self.writer.add_scalar('Loss/actor_learning_rate', self.actor_learning_rate, log_dict['it'])
+        self.writer.add_scalar('Loss/critic_learning_rate', self.critic_learning_rate, log_dict['it'])
+        self.writer.add_scalar('Perf/total_fps', train_log_dict['fps'], log_dict['it'])
+        self.writer.add_scalar('Perf/collection time', log_dict['collection_time'], log_dict['it'])
+        self.writer.add_scalar('Perf/learning_time', log_dict['learn_time'], log_dict['it'])
+        self.writer.add_scalar('Policy/exploration_noise', train_log_dict['exploration_noise'], log_dict['it'])
+        if len(log_dict['rewbuffer']) > 0:
+            self.writer.add_scalar('Train/mean_reward', statistics.mean(log_dict['rewbuffer']), log_dict['it'])
+            self.writer.add_scalar('Train/mean_episode_length', statistics.mean(log_dict['lenbuffer']), log_dict['it'])
+            self.writer.add_scalar('Train/mean_reward/time', statistics.mean(log_dict['rewbuffer']), self.tot_time)
+            self.writer.add_scalar('Train/mean_episode_length/time', statistics.mean(log_dict['lenbuffer']), self.tot_time)
+        if len(env_log_dict) > 0:
+            for k, v in env_log_dict.items():
+                self.writer.add_scalar(k, v, log_dict['it'])
 
-    @property
-    def inference_model(self):
-        return {
-            "actor": self.actor,
-            "critic": self.critic_1 # Return one of the critics for potential use
-        }
-
+    # Evaluation methods (compatible with PPO interface)
     def env_step(self, actor_state):
         obs_dict, rewards, dones, extras = self.env.step(actor_state)
-        actor_state.update(
-            {"obs": obs_dict, "rewards": rewards, "dones": dones, "extras": extras}
-        )
+        actor_state.update({"obs": obs_dict, "rewards": rewards, "dones": dones, "extras": extras})
         return actor_state
 
     @torch.no_grad()
@@ -387,7 +520,6 @@ class TD3(BaseAlgo):
         obs_dict = self.env.reset_all()
         for obs_key in obs_dict.keys():
             print(obs_key, sorted(self.env.config.obs.obs_dict[obs_key]))
-        # move to cpu
         for k in obs_dict:
             obs_dict[k] = obs_dict[k].cpu()
         return obs_dict
@@ -415,7 +547,7 @@ class TD3(BaseAlgo):
         return {"done_indices": [], "stop": False}
 
     def _create_eval_callbacks(self):
-        if hasattr(self.config, 'eval_callbacks') and self.config.eval_callbacks is not None:
+        if self.config.eval_callbacks is not None:
             for cb in self.config.eval_callbacks:
                 self.eval_callbacks.append(instantiate(self.config.eval_callbacks[cb], training_loop=self))
 
@@ -424,7 +556,6 @@ class TD3(BaseAlgo):
         self.env.set_is_evaluating()
         if reset_env:
             _ = self.env.reset_all()
-
         for c in self.eval_callbacks:
             c.on_pre_evaluate_policy()
 
@@ -445,8 +576,7 @@ class TD3(BaseAlgo):
         return actor_state
 
     def _get_inference_policy(self, device=None):
-        self.actor.eval() # switch to evaluation mode
+        self.actor.eval()
         if device is not None:
             self.actor.to(device)
-        # For TD3, the deterministic actor output is the inference action
-        return self.actor.act
+        return self.actor.act_inference

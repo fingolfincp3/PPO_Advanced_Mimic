@@ -28,6 +28,13 @@ algo:
     num_learning_iterations: 4000
     init_at_random_ep_len: True
     eval_callbacks: null
+    
+    # State normalization settings
+    use_state_norm: true  # 是否启用状态归一化
+    state_norm_update_freq: 1  # 状态归一化器更新频率
+    
+    # Linear learning rate decay settings
+    use_linear_lr_decay: false  # 是否启用线性学习率衰减
 
     module_dict:
       actor: 
@@ -36,7 +43,7 @@ algo:
         layer_config:
           type: MLP
           hidden_dims: [512, 256, 128]
-          activation: ELU
+          activation: Tanh
       critic: 
         type: MLP
         input_dim: [critic_obs]

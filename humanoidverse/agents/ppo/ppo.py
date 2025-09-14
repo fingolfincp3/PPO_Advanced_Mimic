@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 
-from humanoidverse.agents.modules.ppo_modules import PPOActor, PPOCritic
+from humanoidverse.agents.modules.ppo_modules import PPOActor, PPOCritic, RunningMeanStd
 from humanoidverse.agents.modules.data_utils import RolloutStorage
 from humanoidverse.envs.base_task.base_task import BaseTask
 from humanoidverse.agents.base_algo.base_algo import BaseAlgo
@@ -87,6 +87,15 @@ class PPO(BaseAlgo):
         self.entropy_coef = self.config.entropy_coef
         self.max_grad_norm = self.config.max_grad_norm
         self.use_clipped_value_loss = self.config.use_clipped_value_loss
+        
+        # State normalization related config
+        self.use_state_norm = getattr(self.config, 'use_state_norm', False)
+        self.state_norm_update_freq = getattr(self.config, 'state_norm_update_freq', 1)
+        
+        # Linear learning rate decay related config
+        self.use_linear_lr_decay = getattr(self.config, 'use_linear_lr_decay', False)
+        self.initial_actor_lr = self.actor_learning_rate  # 保存初始学习率
+        self.initial_critic_lr = self.critic_learning_rate
 
 
     def setup(self):
@@ -95,6 +104,11 @@ class PPO(BaseAlgo):
         self._setup_models_and_optimizer()
         logger.info(f"Setting up Storage")
         self._setup_storage()
+        
+        # Setup state normalization
+        if self.use_state_norm:
+            self._setup_state_normalizers()
+            logger.info("State normalization enabled")
 
     def _setup_models_and_optimizer(self):
         self.actor = PPOActor(
@@ -107,8 +121,8 @@ class PPO(BaseAlgo):
         self.critic = PPOCritic(self.algo_obs_dim_dict,
                                 self.config.module_dict.critic).to(self.device)
 
-        self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=self.actor_learning_rate)
-        self.critic_optimizer = optim.Adam(self.critic.parameters(), lr=self.critic_learning_rate)
+        self.actor_optimizer = optim.Adam(self.actor.parameters(), lr=self.actor_learning_rate, eps=1e-5)
+        self.critic_optimizer = optim.Adam(self.critic.parameters(), lr=self.critic_learning_rate, eps=1e-5)
 
     def _setup_storage(self):
         self.storage = RolloutStorage(self.env.num_envs, self.num_steps_per_env)
@@ -126,12 +140,73 @@ class PPO(BaseAlgo):
         self.storage.register_key('actions_log_prob', shape=(1,), dtype=torch.float)
         self.storage.register_key('action_mean', shape=(self.num_act,), dtype=torch.float)
         self.storage.register_key('action_sigma', shape=(self.num_act,), dtype=torch.float)
+        
+    def _setup_state_normalizers(self):
+        """初始化状态归一化器"""
+        self.state_normalizers = {}
+        
+        # 为每个观测类型创建归一化器
+        for obs_key, obs_dim in self.algo_obs_dim_dict.items():
+            self.state_normalizers[obs_key] = RunningMeanStd(
+                shape=(obs_dim,), 
+                device=self.device
+            )
+            logger.info(f"Created state normalizer for {obs_key} with shape ({obs_dim},)")
 
     def _eval_mode(self):
         self.actor.eval()
         self.critic.eval()
 
+    def _normalize_obs(self, obs_dict):
+        """对观测进行归一化"""
+        if not self.use_state_norm:
+            return obs_dict
+            
+        normalized_obs_dict = {}
+        for obs_key, obs_value in obs_dict.items():
+            if obs_key in self.state_normalizers:
+                normalized_obs_dict[obs_key] = self.state_normalizers[obs_key].normalize(obs_value)
+            else:
+                normalized_obs_dict[obs_key] = obs_value
+        return normalized_obs_dict
+    
+    def _update_state_normalizers(self, obs_dict):
+        """更新状态归一化器的统计信息"""
+        if not self.use_state_norm:
+            return
+            
+        for obs_key, obs_value in obs_dict.items():
+            if obs_key in self.state_normalizers:
+                # 只在训练模式下更新统计信息
+                if self.actor.training:
+                    self.state_normalizers[obs_key].update(obs_value)
+
     def _train_mode(self):
+        self.actor.train()
+        self.critic.train()
+        
+    def _update_linear_lr_decay(self, current_iteration):
+        """线性衰减学习率"""
+        if not self.use_linear_lr_decay:
+            return
+            
+        # 计算进度比例 (0 -> 1)
+        progress = current_iteration / self.num_learning_iterations
+        progress = min(progress, 1.0)  # 确保不超过1
+        
+        # 线性衰减: lr = initial_lr * (1 - progress)
+        current_actor_lr = self.initial_actor_lr * (1.0 - progress)
+        current_critic_lr = self.initial_critic_lr * (1.0 - progress)
+        
+        # 更新优化器的学习率
+        for param_group in self.actor_optimizer.param_groups:
+            param_group['lr'] = current_actor_lr
+        for param_group in self.critic_optimizer.param_groups:
+            param_group['lr'] = current_critic_lr
+            
+        # 更新存储的学习率值
+        self.actor_learning_rate = current_actor_lr
+        self.critic_learning_rate = current_critic_lr
         self.actor.train()
         self.critic.train()
 
@@ -142,28 +217,62 @@ class PPO(BaseAlgo):
             loaded_dict = torch.load(ckpt_path, map_location=self.device)
             self.actor.load_state_dict(loaded_dict["actor_model_state_dict"])
             self.critic.load_state_dict(loaded_dict["critic_model_state_dict"])
+            
+            # 加载状态归一化器
+            if self.use_state_norm and "state_normalizers" in loaded_dict:
+                for obs_key, normalizer_state in loaded_dict["state_normalizers"].items():
+                    if obs_key in self.state_normalizers:
+                        self.state_normalizers[obs_key].load_state_dict(normalizer_state)
+                logger.info("State normalizers loaded from checkpoint")
             if self.load_optimizer:
                 self.actor_optimizer.load_state_dict(loaded_dict["actor_optimizer_state_dict"])
                 self.critic_optimizer.load_state_dict(loaded_dict["critic_optimizer_state_dict"])
                 self.actor_learning_rate = loaded_dict['actor_optimizer_state_dict']['param_groups'][0]['lr']
                 self.critic_learning_rate = loaded_dict['critic_optimizer_state_dict']['param_groups'][0]['lr']
+                
+                # 恢复初始学习率（用于线性衰减）
+                if 'initial_actor_lr' in loaded_dict:
+                    self.initial_actor_lr = loaded_dict['initial_actor_lr']
+                    self.initial_critic_lr = loaded_dict['initial_critic_lr']
+                else:
+                    # 如果检查点中没有初始学习率，使用当前学习率作为初始值
+                    self.initial_actor_lr = self.actor_learning_rate
+                    self.initial_critic_lr = self.critic_learning_rate
+                
                 self.set_learning_rate(self.actor_learning_rate, self.critic_learning_rate)
                 logger.info(f"Optimizer loaded from checkpoint")
                 logger.info(f"Actor Learning rate: {self.actor_learning_rate}")
                 logger.info(f"Critic Learning rate: {self.critic_learning_rate}")
+                if self.use_linear_lr_decay:
+                    logger.info(f"Initial Actor Learning rate: {self.initial_actor_lr}")
+                    logger.info(f"Initial Critic Learning rate: {self.initial_critic_lr}")
             self.current_learning_iteration = loaded_dict["iter"]
             return loaded_dict["infos"]
 
     def save(self, path, infos=None):
         logger.info(f"Saving checkpoint to {path}")
-        torch.save({
+        save_dict = {
             'actor_model_state_dict': self.actor.state_dict(),
             'critic_model_state_dict': self.critic.state_dict(),
             'actor_optimizer_state_dict': self.actor_optimizer.state_dict(),
             'critic_optimizer_state_dict': self.critic_optimizer.state_dict(),
             'iter': self.current_learning_iteration,
             'infos': infos,
-        }, path)
+        }
+        
+        # 保存初始学习率（用于线性衰减）
+        if self.use_linear_lr_decay:
+            save_dict['initial_actor_lr'] = self.initial_actor_lr
+            save_dict['initial_critic_lr'] = self.initial_critic_lr
+        
+        # 保存状态归一化器
+        if self.use_state_norm:
+            save_dict['state_normalizers'] = {
+                obs_key: normalizer.state_dict() 
+                for obs_key, normalizer in self.state_normalizers.items()
+            }
+            
+        torch.save(save_dict, path)
         
     def learn(self):
         if self.init_at_random_ep_len:
@@ -172,6 +281,9 @@ class PPO(BaseAlgo):
         obs_dict = self.env.reset_all()
         for obs_key in obs_dict.keys():
             obs_dict[obs_key] = obs_dict[obs_key].to(self.device)
+            
+        # 更新状态归一化器的统计信息
+        self._update_state_normalizers(obs_dict)
             
         self._train_mode()
 
@@ -183,6 +295,10 @@ class PPO(BaseAlgo):
         # for it in track(range(self.current_learning_iteration, tot_iter), description="Learning Iterations"):
         for it in range(self.current_learning_iteration, tot_iter):
             self.start_time = time.time()
+            
+            # 更新线性衰减学习率
+            current_relative_iter = it - self.current_learning_iteration
+            self._update_linear_lr_decay(current_relative_iter)
 
             # Jiawei: Need to return obs_dict to update the obs_dict for the next iteration
             # Otherwise, we will keep using the initial obs_dict for the whole training process
@@ -233,12 +349,19 @@ class PPO(BaseAlgo):
     def _rollout_step(self, obs_dict):
         with torch.inference_mode():
             for i in range(self.num_steps_per_env):
+                # 更新状态归一化器（每隔几步更新一次）
+                if i % self.state_norm_update_freq == 0:
+                    self._update_state_normalizers(obs_dict)
+                
+                # 对观测进行归一化
+                normalized_obs_dict = self._normalize_obs(obs_dict)
+                
                 # Compute the actions and values
                 # actions = self.actor.act(obs_dict["actor_obs"]).detach()
 
                 policy_state_dict = {}
-                policy_state_dict = self._actor_rollout_step(obs_dict, policy_state_dict)
-                values = self._critic_eval_step(obs_dict).detach()
+                policy_state_dict = self._actor_rollout_step(normalized_obs_dict, policy_state_dict)
+                values = self._critic_eval_step(normalized_obs_dict).detach()
                 policy_state_dict["values"] = values
 
                 ## Append states to storage
@@ -284,9 +407,12 @@ class PPO(BaseAlgo):
             self.start_time = self.stop_time
             
             # prepare data for training
+            
+            # 对最后的观测进行归一化
+            normalized_last_obs_dict = self._normalize_obs(obs_dict)
 
             returns, advantages = self._compute_returns(
-                last_obs_dict=obs_dict,
+                last_obs_dict=normalized_last_obs_dict,
                 policy_state_dict=dict(values=self.storage.query_key('values'), 
                 dones=self.storage.query_key('dones'), 
                 rewards=self.storage.query_key('rewards'))
@@ -390,16 +516,24 @@ class PPO(BaseAlgo):
         old_actions_log_prob_batch = policy_state_dict['actions_log_prob']
         old_mu_batch = policy_state_dict['action_mean']
         old_sigma_batch = policy_state_dict['action_sigma']
+        
+        # 对当前批次的观测进行归一化
+        normalized_policy_state_dict = {}
+        for key, value in policy_state_dict.items():
+            if key in self.algo_obs_dim_dict:
+                normalized_policy_state_dict[key] = self._normalize_obs({key: value})[key]
+            else:
+                normalized_policy_state_dict[key] = value
 
-        self._actor_act_step(policy_state_dict)
+        self._actor_act_step(normalized_policy_state_dict)
         actions_log_prob_batch = self.actor.get_actions_log_prob(actions_batch)
-        value_batch = self._critic_eval_step(policy_state_dict)
+        value_batch = self._critic_eval_step(normalized_policy_state_dict)
         mu_batch = self.actor.action_mean
         sigma_batch = self.actor.action_std
         entropy_batch = self.actor.entropy
 
-        # KL
-        if self.desired_kl != None and self.schedule == 'adaptive':
+        # KL - 如果启用线性学习率衰减，则跳过KL自适应调度
+        if self.desired_kl != None and self.schedule == 'adaptive' and not self.use_linear_lr_decay:
             with torch.inference_mode():
                 kl = torch.sum(
                     torch.log(sigma_batch / old_sigma_batch + 1.e-5) + (torch.square(old_sigma_batch) + torch.square(old_mu_batch - mu_batch)) / (2.0 * torch.square(sigma_batch)) - 0.5, axis=-1)
@@ -557,6 +691,21 @@ class PPO(BaseAlgo):
         if len(env_log_dict) > 0:
             for k, v in env_log_dict.items():
                 self.writer.add_scalar(k, v, log_dict['it'])
+        
+        # Log state normalization statistics
+        if self.use_state_norm:
+            for obs_key, normalizer in self.state_normalizers.items():
+                self.writer.add_scalar(f'StateNorm/{obs_key}_mean_norm', torch.norm(normalizer.mean), log_dict['it'])
+                self.writer.add_scalar(f'StateNorm/{obs_key}_std_mean', torch.sqrt(normalizer.var).mean(), log_dict['it'])
+                self.writer.add_scalar(f'StateNorm/{obs_key}_count', normalizer.count, log_dict['it'])
+        
+        # Log linear learning rate decay progress
+        if self.use_linear_lr_decay:
+            current_relative_iter = log_dict['it'] - self.current_learning_iteration + self.num_learning_iterations
+            progress = min(current_relative_iter / self.num_learning_iterations, 1.0)
+            self.writer.add_scalar('LR_Decay/progress', progress, log_dict['it'])
+            self.writer.add_scalar('LR_Decay/actor_lr_ratio', self.actor_learning_rate / self.initial_actor_lr, log_dict['it'])
+            self.writer.add_scalar('LR_Decay/critic_lr_ratio', self.critic_learning_rate / self.initial_critic_lr, log_dict['it'])
 
     ##########################################################################################
     # Code for Evaluation
@@ -620,7 +769,9 @@ class PPO(BaseAlgo):
             c.on_post_evaluate_policy()
 
     def _pre_eval_env_step(self, actor_state: dict):
-        actions = self.eval_policy(actor_state["obs"]['actor_obs'])
+        # 对观测进行归一化（评估时不更新统计信息）
+        normalized_obs = self._normalize_obs(actor_state["obs"])
+        actions = self.eval_policy(normalized_obs['actor_obs'])
         actor_state.update({"actions": actions})
         for c in self.eval_callbacks:
             actor_state = c.on_pre_eval_env_step(actor_state)

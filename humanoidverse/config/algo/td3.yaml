@@ -4,25 +4,37 @@ algo:
   _target_: humanoidverse.agents.td3.td3.TD3
   _recursive_: False
   config:
-    # TD3 specific parameters
-    buffer_size: 1000000
-    batch_size: 256
-    gamma: 0.99
-    tau: 0.005
-    policy_noise: 0.2
-    noise_clip: 0.5
-    policy_freq: 2 # Delayed policy update frequency
-    actor_learning_rate: 3.e-4
-    critic_learning_rate: 3.e-4
-    expl_noise: 0.1 # Std of Gaussian exploration noise
-    start_timesteps: 25000 # Timesteps for random actions at the beginning
-
-    # Common parameters
-    save_interval: 5000
+    # Training related Config
+    num_steps_per_env: 24
+    save_interval: 100
     load_optimizer: True
-    num_learning_iterations: 1000000 # Total training iterations
+    num_learning_iterations: 4000
+    init_at_random_ep_len: True
+    eval_callbacks: null
 
-    # Module configurations
+    # TD3 specific parameters - 调整以改善收敛
+    actor_learning_rate: 3.e-4  # 降低学习率提高稳定性
+    critic_learning_rate: 3.e-4
+    gamma: 0.99
+    tau: 0.005  # soft update coefficient for target networks
+    
+    # Training schedule - 增加训练频率
+    num_learning_epochs: 2  # 增加到2
+    num_mini_batches: 4  # Number of batches per epoch
+    
+    # Regularization
+    max_grad_norm: 1.0
+    
+    # TD3 specific exploration and update parameters - 增加探索
+    policy_delay: 2  # Update policy every policy_delay critic updates
+    target_noise: 0.3  # 增加目标噪声
+    noise_clip: 0.5  # Range to clip target policy noise
+    exploration_noise: 0.3  # 大幅增加探索噪声
+    
+    # Experience replay - 增加buffer大小
+    replay_buffer_size: 20000  # Size of the replay buffer
+
+    # Network architecture
     module_dict:
       actor: 
         input_dim: [actor_obs]
@@ -32,8 +44,8 @@ algo:
           hidden_dims: [256, 256]
           activation: ReLU
       critic: 
-        input_dim: [critic_obs] # Note: action dim is added internally in TD3Critic
-        output_dim: ['1']
+        input_dim: [critic_obs]  # Will be modified internally to include action dimension
+        output_dim: [1]
         layer_config:
           type: MLP
           hidden_dims: [256, 256]
